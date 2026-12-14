@@ -1,7 +1,7 @@
 import { notFound } from "next/navigation";
 import { serverIp } from "@/lib/servers";
 import { restoreFreeDomainAction } from "@/app/actions/domains";
-import { AddDomainForm } from "@/components/domains";
+import { AddDomainForm, CatchAllForm } from "@/components/domains";
 import { DomainRow } from "@/components/domain-row";
 import { RefreshEvery } from "@/components/refresh";
 import { CARD, KeyValues, Notice, PageHeader, SettingsRow } from "@/components/page";
@@ -52,6 +52,15 @@ export default async function DomainsPage({ params }: { params: Promise<{ slug: 
           </div>
         )}
       </section>
+      {project.runtime.kind === "node" && (
+        <SettingsRow
+          title="Other hostnames"
+          description="For link domains and Cloudflare for SaaS: custom hostnames your customers point at you, which you can't list one by one. One app per server."
+          id="other-hostnames"
+        >
+          <CatchAllForm slug={project.slug} on={project.catchAll} />
+        </SettingsRow>
+      )}
       <SettingsRow title="How it works">
         <KeyValues
           inset

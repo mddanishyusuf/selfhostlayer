@@ -7,7 +7,7 @@ import { releaseActions } from "../src/actions/release.ts";
 import { unitActions } from "../src/actions/unit.ts";
 import { NO_IO, type ActionTable } from "../src/context.ts";
 import { BIN } from "../src/exec.ts";
-import { parseLiveMarker, renderCaddySite } from "../src/templates/caddy-site.ts";
+import { CATCH_ALL_MARKER, hasCatchAll, parseLiveMarker, renderCaddySite } from "../src/templates/caddy-site.ts";
 import { testEnv, type TestEnv } from "./helpers.ts";
 
 let env: TestEnv;
@@ -39,6 +39,26 @@ describe("renderCaddySite", () => {
     expect(() => renderCaddySite({ ...base, redirects: [{ from: "www.hello.com", to: "evil.com" }] })).toThrow(/site's domains/);
     expect(() => renderCaddySite({ ...base, redirects: [{ from: "hello.com", to: "hello.com" }] })).toThrow(/twice/);
     expect(() => renderCaddySite({ ...base, redirects: [{ from: "www.hello.com {", to: "hello.com" }] })).toThrow(/from/);
+  });
+
+  it("answers every other hostname over plain HTTP with catchAll, and only then", async () => {
+    const base = { slug: "hello", color: "green" as const, port: 4001, domains: ["hello.com"] };
+    const site = renderCaddySite({ ...base, catchAll: true });
+    await expect(site).toMatchFileSnapshot("./__snapshots__/hello-catch-all.caddy");
+    expect(site.split("\n")[1]).toBe(CATCH_ALL_MARKER);
+    expect(site).toContain("\nhttp:// {\n\tencode zstd gzip\n\treverse_proxy 127.0.0.1:4001 {");
+    expect(site).not.toMatch(/http:\/\/ \{[\s\S]*redir/);
+    expect(parseLiveMarker(site)).toEqual({ slug: "hello", color: "green", port: 4001 });
+    expect(hasCatchAll(site)).toBe(true);
+    expect(hasCatchAll(renderCaddySite(base))).toBe(false);
+    expect(renderCaddySite({ ...base, catchAll: false })).toBe(renderCaddySite(base));
+    expect(() => renderCaddySite({ ...base, catchAll: "yes" as unknown as boolean })).toThrow(/catchAll/);
+  });
+
+  it("recognizes catch-all sites written by hand", () => {
+    expect(hasCatchAll("http:// {\n\treverse_proxy 127.0.0.1:4000\n}\n")).toBe(true);
+    expect(hasCatchAll("# hand-made\n:80 {\n\trespond hi\n}\n")).toBe(true);
+    expect(hasCatchAll("hello.com {\n\tredir http://example.com\n}\n")).toBe(false);
   });
 
   it("validates domains", () => {
@@ -82,6 +102,38 @@ describe("proxy.set", () => {
       code: "invalid_config",
     });
     expect(readFileSync(join(env.paths.caddySitesDir, "hello.caddy"), "utf8")).toBe(before);
+  });
+
+  it("adds the catch-all for a Node app and takes it away again", async () => {
+    const res = await run("proxy.set", { slug: "hello", color: "blue", domains: ["hello.internal"], catchAll: true });
+    expect(res.catchAll).toBe(true);
+    const path = join(env.paths.caddySitesDir, "hello.caddy");
+    expect(readFileSync(path, "utf8")).toContain(`\nhttp:// {\n\tencode zstd gzip\n\treverse_proxy 127.0.0.1:${res.port} {`);
+    await run("proxy.set", { slug: "hello", color: "blue", domains: ["hello.internal"] });
+    expect(hasCatchAll(readFileSync(path, "utf8"))).toBe(false);
+  });
+
+  it("refuses a second catch-all on the server, its own or one written by hand", async () => {
+    await run("app.create", { slug: "other" });
+    await run("proxy.set", { slug: "other", color: "blue", domains: ["other.internal"], catchAll: true });
+    await expect(run("proxy.set", { slug: "hello", color: "blue", domains: ["hello.internal"], catchAll: true })).rejects.toMatchObject({
+      code: "conflict",
+      message: expect.stringContaining("other.caddy"),
+    });
+    // The same app keeps its own catch-all through a deploy.
+    await run("proxy.set", { slug: "other", color: "green", domains: ["other.internal"], catchAll: true });
+
+    await run("proxy.set", { slug: "other", color: "green", domains: ["other.internal"] });
+    writeFileSync(join(env.paths.caddySitesDir, "zz-links.caddy"), "http:// {\n\treverse_proxy 127.0.0.1:4000\n}\n");
+    await expect(run("proxy.set", { slug: "hello", color: "blue", domains: ["hello.internal"], catchAll: true })).rejects.toMatchObject({
+      code: "conflict",
+      message: expect.stringContaining("zz-links.caddy"),
+    });
+  });
+
+  it("allows the catch-all only for Node apps", async () => {
+    await expect(run("proxy.set", { slug: "hello", static: true, domains: ["hello.internal"], catchAll: true })).rejects.toThrow(/catchAll/);
+    await expect(run("proxy.set", { slug: "hello", color: "blue", domains: ["hello.internal"], catchAll: "on" })).rejects.toThrow(/catchAll/);
   });
 
   it("removes a brand-new site when Caddy refuses it", async () => {

@@ -22,7 +22,7 @@ import { backUpProject } from "./backup/runner";
 import { checkCertificate } from "./cert";
 import { syncCrons } from "./crons";
 import { hasProcesses, listWorkers, syncWorkers } from "./workers";
-import { servingConfig } from "./domains";
+import { servingConfig, setNodeProxy } from "./domains";
 import { getApp } from "./github-store";
 import { BUILD_SLOTS, readState } from "./panel-state";
 import { latestCommit } from "./github-repo";
@@ -470,7 +470,7 @@ async function runHere(id: number): Promise<void> {
       const started = await agent<{ readyMs: number; port: number }>("unit.start", { slug: p.slug, color: idle, healthPath: p.runtime.healthPath, timeoutSec: 120 });
       log(id, `Healthy on port ${started.port} after ${(started.readyMs / 1000).toFixed(1)}s\n`);
       setStatus("switching", "switch");
-      await agent("proxy.set", { slug: p.slug, ...serving(p), color: idle });
+      await setNodeProxy(p, { ...serving(p), color: idle });
       if (status.live) {
         // Let requests already on the old version finish.
         await new Promise((r) => setTimeout(r, DRAIN_MS));

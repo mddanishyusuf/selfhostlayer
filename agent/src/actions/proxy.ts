@@ -1,12 +1,12 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { basename, join } from "node:path";
 import { assertColor, assertSlug, ValidationError } from "@layer/protocol";
 import type { ActionTable, Context, Params } from "../context.ts";
 import { ActionError } from "../errors.ts";
 import { BIN } from "../exec.ts";
 import { childOf, ensureDir, removeManaged, writeFileAtomic } from "../fsutil.ts";
-import { assertDomains, assertRedirects, renderCaddySite, renderStaticSite } from "../templates/caddy-site.ts";
+import { assertDomains, assertRedirects, hasCatchAll, renderCaddySite, renderStaticSite } from "../templates/caddy-site.ts";
 import { parseColorEnvPort } from "../templates/env-file.ts";
 import { assertBlocks, phpSocketDir, renderPhpSite } from "../templates/php.ts";
 import { appLayout } from "./app.ts";
@@ -22,6 +22,16 @@ async function proxySet(params: Params, ctx: Context) {
   const domains = assertDomains(params.domains);
   const app = appLayout(ctx, slug);
   if (!existsSync(app.etcDir)) throw new ActionError("not_found", `app ${slug} doesn't exist`);
+
+  if (params.catchAll !== undefined && typeof params.catchAll !== "boolean") throw new ValidationError("catchAll", "must be true or false");
+  const catchAll = params.catchAll === true;
+  if (catchAll && (params.php === true || params.static === true)) {
+    throw new ValidationError("catchAll", "only a Node app can answer other hostnames");
+  }
+  if (catchAll) {
+    const other = catchAllOwner(ctx.paths.caddySitesDir, `${slug}.caddy`);
+    if (other) throw new ActionError("conflict", `${other} already answers every other hostname on this server; Caddy allows only one`);
+  }
 
   let content: string;
   let target: Record<string, unknown>;
@@ -48,8 +58,8 @@ async function proxySet(params: Params, ctx: Context) {
     const port = existsSync(app.colorEnv(color)) ? parseColorEnvPort(readFileSync(app.colorEnv(color), "utf8")) : null;
     if (port === null) throw new ActionError("not_found", `no port for ${color}`);
     const redirects = assertRedirects(params.redirects, domains);
-    content = renderCaddySite({ slug, color, port, domains, redirects });
-    target = { color, port, redirects };
+    content = renderCaddySite({ slug, color, port, domains, redirects, catchAll });
+    target = { color, port, redirects, catchAll };
   }
 
   ensureDir(ctx.paths.caddySitesDir, 0o755);
@@ -67,6 +77,20 @@ async function proxySet(params: Params, ctx: Context) {
   if (params.php === true) await watchLogins(ctx, slug);
   if (params.php !== true) pointCurrent(app.appDir, params.static === true ? staticSha(ctx, slug) : liveSha(app.appDir, String(params.color)));
   return { slug, domains, ...target };
+}
+
+/** Another site file (not `own`) that answers every hostname: the file's name, or null. */
+function catchAllOwner(dir: string, own: string): string | null {
+  if (!existsSync(dir)) return null;
+  for (const name of readdirSync(dir)) {
+    if (name === own || !name.endsWith(".caddy")) continue;
+    try {
+      if (hasCatchAll(readFileSync(join(dir, name), "utf8"))) return name;
+    } catch {
+      // Unreadable or vanished: nothing to compare with.
+    }
+  }
+  return null;
 }
 
 /** The sha a color points at (blue → releases/<sha>). */

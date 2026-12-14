@@ -1,6 +1,7 @@
 // A project's domains: the free host, custom domains and redirect hosts.
 // Only active ones are served; a custom domain becomes active once public DNS
 // points it at this server.
+import { AgentError } from "@layer/protocol";
 import { agent } from "./agent";
 import { getSite, wordpressBlocks } from "./sites";
 import { db, now } from "./db";
@@ -136,5 +137,19 @@ export async function applyDomains(project: Project): Promise<void> {
   }
   const status = await agent<{ live: "blue" | "green" | null }>("unit.status", { slug: project.slug }).catch(() => ({ live: null }));
   if (!status.live) return;
-  await agent("proxy.set", { slug: project.slug, domains, redirects, color: status.live });
+  await setNodeProxy(project, { domains, redirects, color: status.live });
+}
+
+/**
+ * proxy.set for a Node app, with its catch-all (Domains → Other hostnames).
+ * An agent older than the catch-all ignores the flag, so its answer is checked.
+ */
+export async function setNodeProxy(
+  project: Project,
+  serving: { domains: string[]; redirects: { from: string; to: string }[]; color: "blue" | "green" },
+): Promise<void> {
+  const res = await agent<{ catchAll?: boolean }>("proxy.set", { slug: project.slug, ...serving, catchAll: project.catchAll });
+  if (project.catchAll && res.catchAll !== true) {
+    throw new AgentError("outdated", "This server's agent is too old to answer other hostnames. Update the server (Settings → Updates), then try again.");
+  }
 }

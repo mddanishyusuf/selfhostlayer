@@ -5,7 +5,7 @@ import { boxConfig, freeHost } from "@/lib/box";
 import { isRootDomain } from "@/lib/dns";
 import { verifyDomain } from "@/lib/domain-check";
 import { addDomain, applyDomains, canRemove, getDomain, hostTaken, listDomains, normalizeHost, removeDomain } from "@/lib/domains";
-import { getProject, getProjectBySlug, setFreeHost } from "@/lib/projects";
+import { catchAllElsewhere, getProject, getProjectBySlug, setCatchAll, setFreeHost } from "@/lib/projects";
 import { requireUser } from "@/lib/session";
 
 export interface DomainState {
@@ -79,4 +79,31 @@ export async function restoreFreeDomainAction(form: FormData): Promise<void> {
   setFreeHost(project.id, host);
   await applyDomains(project);
   revalidatePath(`/projects/${project.slug}/domains`);
+}
+
+export interface CatchAllState {
+  error?: string;
+}
+
+/** Domains → Other hostnames: on, the app also answers every hostname no site on its server names, over plain HTTP. */
+export async function setCatchAllAction(_prev: CatchAllState, form: FormData): Promise<CatchAllState> {
+  await requireUser();
+  const project = getProjectBySlug(field(form, "slug"));
+  if (!project) return { error: "Project not found." };
+  if (project.runtime.kind !== "node") return { error: "Only Node apps can answer other hostnames." };
+  const on = field(form, "on") === "1";
+  if (on) {
+    const other = catchAllElsewhere(project);
+    if (other) return { error: `${other.slug} already answers other hostnames on this server. Turn it off there first: only one app per server can.` };
+  }
+  setCatchAll(project.id, on);
+  try {
+    // Live now if the app is running; otherwise its next deploy applies it.
+    await applyDomains({ ...project, catchAll: on });
+  } catch (err) {
+    setCatchAll(project.id, project.catchAll);
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
+  revalidatePath(`/projects/${project.slug}/domains`);
+  return {};
 }

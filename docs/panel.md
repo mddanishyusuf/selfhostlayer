@@ -96,6 +96,8 @@ Adding a domain can also add `www.` in front of it, redirecting to it.
 
 The certificate status on the page is this server's own, checked directly, so it stays accurate behind the proxy. Apps and the Requests tab see the visitor's real address: Caddy takes `CF-Connecting-IP` from Cloudflare's published address ranges, and from nowhere else.
 
+**Other hostnames.** A Node app that serves hostnames you can't list one by one (a link domain, or your customers' own domains through Cloudflare for SaaS) can answer every hostname no site on its server names. Press **Answer other hostnames** on its Domains page. Those requests reach the app over plain HTTP, with no redirect to HTTPS and no certificate from this server, so keep Cloudflare's proxy in front of them with SSL/TLS set to **Flexible** for that zone. Only one app per server can do this (Caddy allows one such site), and the setting moves with the app to another server.
+
 The free `<app>.<apps domain>` address keeps working next to your domains. Once one of your own domains is live, its remove button turns it off, and **Add it back** restores it. A project's last live domain can't be removed, so the app always answers somewhere.
 
 ```sh

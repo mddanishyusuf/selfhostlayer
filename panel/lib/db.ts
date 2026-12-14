@@ -317,6 +317,8 @@ const MIGRATIONS = [
      totals TEXT NOT NULL DEFAULT '{}',
      created_at INTEGER NOT NULL
    );`,
+  // Domains → Other hostnames: the app also answers every hostname no site names, over plain HTTP (lib/domains.ts).
+  `ALTER TABLE projects ADD COLUMN catch_all INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 function open(): DatabaseSync {

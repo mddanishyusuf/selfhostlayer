@@ -25,6 +25,8 @@ export interface Project {
   catalogApp: string | null;
   /** The server it runs on (Settings → Servers); null: the panel's own. */
   serverId: number | null;
+  /** Also answers every hostname no site names, over plain HTTP (Domains → Other hostnames). Node apps only. */
+  catchAll: boolean;
 }
 
 interface Row {
@@ -47,6 +49,7 @@ interface Row {
   source: Project["source"];
   catalog_app: string | null;
   server_id: number | null;
+  catch_all: number;
 }
 
 const fromRow = (r: Row): Project => ({
@@ -69,6 +72,7 @@ const fromRow = (r: Row): Project => ({
   source: r.source,
   catalogApp: r.catalog_app,
   serverId: r.server_id ?? null,
+  catchAll: r.catch_all === 1,
 });
 
 /** An app slug from a repo (and folder) name: lowercase, a-z0-9 and single hyphens, unique. */
@@ -82,7 +86,7 @@ export function slugFor(base: string, taken: (slug: string) => boolean): string 
 
 export const slugTaken = (slug: string) => !!db().prepare("SELECT 1 FROM projects WHERE slug = ?").get(slug);
 
-export type NewProject = Omit<Project, "id" | "source" | "catalogApp" | "serverId"> & Partial<Pick<Project, "source" | "catalogApp" | "serverId">>;
+export type NewProject = Omit<Project, "id" | "source" | "catalogApp" | "serverId" | "catchAll"> & Partial<Pick<Project, "source" | "catalogApp" | "serverId">>;
 
 export function createProject(p: NewProject): Project {
   const result = db()
@@ -171,6 +175,18 @@ export function setProjectFile(projectId: number, path: string, content: string)
 
 export function deleteProjectFile(projectId: number, path: string): void {
   db().prepare("DELETE FROM project_files WHERE project_id = ? AND path = ?").run(projectId, path);
+}
+
+/** The other project on the same server (null: the panel's own) that answers other hostnames, if any. */
+export function catchAllElsewhere(project: Project): Project | null {
+  const row = db()
+    .prepare("SELECT * FROM projects WHERE catch_all = 1 AND id != ? AND server_id IS ?")
+    .get(project.id, project.serverId) as Row | undefined;
+  return row ? fromRow(row) : null;
+}
+
+export function setCatchAll(id: number, on: boolean): void {
+  db().prepare("UPDATE projects SET catch_all = ? WHERE id = ?").run(on ? 1 : 0, id);
 }
 
 export function setMemory(id: number, memoryMb: number): void {

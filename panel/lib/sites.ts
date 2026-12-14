@@ -8,7 +8,7 @@ import { agent } from "./agent";
 import { boxConfig } from "./box";
 import { decrypt, encrypt } from "./crypto";
 import { db } from "./db";
-import { addDomain } from "./domains";
+import { addDomain, setNodeProxy } from "./domains";
 import { nodeReleases } from "./node-releases";
 import { freeHostOn } from "./servers";
 import { createProject, listProjects, projectEnv, setProjectEnv, slugFor, slugTaken, type Project } from "./projects";
@@ -250,6 +250,6 @@ async function deployGhost(r: SiteRun, site: Site) {
     r.log(`The owner's account is made (${site.ownerEmail}). Its password is on the site's page, once.\n`);
   }
   r.setStatus("switching", "switch");
-  await agent("proxy.set", { slug: p.slug, ...r.serving, color: idle });
+  await setNodeProxy(p, { ...r.serving, color: idle });
   return { color: idle, version, release };
 }
