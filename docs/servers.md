@@ -22,14 +22,14 @@ One panel can deploy to several servers. Your projects, sites and their database
 
 On a project's **Settings**, **Server → Move to** moves it to another server, and back:
 
-1. It's made on the other server, with the databases and Redis it has.
-2. It's built and started there.
-3. Its data (files and databases) is copied from a snapshot of the old server.
+1. It's made on the other server, with the databases and Redis it has. If that server already has an app of the same name, the move stops there and touches nothing.
+2. Its data (files and databases) is copied from a snapshot of the old server, before anything starts on the new one. Postgres travels as plain SQL, so the new server can run an older PostgreSQL than the old one.
+3. It's built and started there, on that data.
 4. Its free address moves to the new server's. Its own domains wait until their DNS points at the new IP. The Domains page shows them pending, then live.
 
 The old copy keeps running, so nothing is down while DNS changes. Once the domains are live on the new server, press **Remove the old copy**: it's stopped and removed there, with its data archived on that server.
 
-If the deploy on the new server fails, the project goes back to its old server as it was.
+If copying the data or the deploy on the new server fails, the copy there is removed and the project stays on its old server as it was. A database that doesn't load is never left half done: the restore puts the files back too, and says why (for example, a backup's Postgres dump from a newer PostgreSQL than the server has).
 
 Changes made on the old copy after the snapshot stay there. For a busy app, move it when it's quiet. Sites can't move yet.
 

@@ -79,12 +79,16 @@ function findDatabases(dir, rel, out) {
   let mysql = null;
   const url = process.env.DATABASE_URL || "";
   if (url.startsWith("postgresql://")) {
-    const dump = path.join(snap, ".layer-postgres.dump");
+    // For another server (a move), plain SQL: any PostgreSQL can load it, while
+    // an older pg_restore can't read a newer one's custom-format dump.
+    const plain = process.env.LAYER_PG_PLAIN === "1";
+    const dump = path.join(snap, plain ? ".layer-postgres.sql" : ".layer-postgres.dump");
     // The password in the environment, as for MySQL below; the URL without it.
     const u = new URL(url);
     const password = decodeURIComponent(u.password);
     u.password = "";
-    const r = spawnSync("/usr/bin/pg_dump", ["--format=custom", "--no-owner", "--no-privileges", "--file=" + dump, u.href], { stdio: ["ignore", "ignore", "pipe"], encoding: "utf8", env: { ...process.env, PGPASSWORD: password } });
+    const format = plain ? ["--format=plain", "--clean", "--if-exists"] : ["--format=custom"];
+    const r = spawnSync("/usr/bin/pg_dump", [...format, "--no-owner", "--no-privileges", "--file=" + dump, u.href], { stdio: ["ignore", "ignore", "pipe"], encoding: "utf8", env: { ...process.env, PGPASSWORD: password } });
     if (r.status !== 0) {
       console.error("layer: pg_dump failed: " + String(r.stderr || r.error).trim().split("\n").pop());
       process.exit(5);
@@ -142,7 +146,7 @@ function findDatabases(dir, rel, out) {
 
   const excludes = path.join(stage, "excludes");
   const skip = databases.flatMap((rel) => ["", "-wal", "-shm", "-journal"].map((s) => "./" + rel + s));
-  skip.push("./.layer-postgres.dump", "./.layer-mysql.sql", "./.layer-mysql8.sql", "./.layer-mongodb.archive");
+  skip.push("./.layer-postgres.dump", "./.layer-postgres.sql", "./.layer-mysql.sql", "./.layer-mysql8.sql", "./.layer-mongodb.archive");
   fs.writeFileSync(excludes, skip.join("\n") + "\n");
   const tar = spawn(
     "/usr/bin/tar",
@@ -312,7 +316,7 @@ receive().then((database) => {
     const top = fs.readdirSync(work, { withFileTypes: true });
     const root = top.length === 1 && top[0].isDirectory() ? top[0].name : "";
     const base = root ? path.join(work, root) : work;
-    for (const [dump, engine] of [[".layer-postgres.dump", "Postgres"], [".layer-mysql.sql", "MySQL"], [".layer-mysql8.sql", "MySQL 8"], [".layer-mongodb.archive", "MongoDB"]]) {
+    for (const [dump, engine] of [[".layer-postgres.dump", "Postgres"], [".layer-postgres.sql", "Postgres"], [".layer-mysql.sql", "MySQL"], [".layer-mysql8.sql", "MySQL 8"], [".layer-mongodb.archive", "MongoDB"]]) {
       if (!fs.existsSync(path.join(base, dump))) continue;
       fs.rmSync(path.join(base, dump));
       console.log("Skipped " + dump + ": " + engine + " data comes back through a backup restore.");
@@ -365,18 +369,33 @@ export const RESTORE_JOB = [
   'chmod 700 -- "$new"',
   'if [ -e "$app/data" ]; then mv -- "$app/data" "$app/data.before-restore-$stamp"; fi',
   'mv -- "$new" "$app/data"',
-  // The app's Postgres, from the dump inside the backup (with the app's own role).
-  'dump="$app/data/.layer-postgres.dump"',
-  'if [ -f "$dump" ]; then',
+  // The app's Postgres, from the dump inside the backup (with the app's own
+  // role): a custom-format .layer-postgres.dump (backups) or plain SQL
+  // .layer-postgres.sql (moves). Either loads in one transaction, so when it
+  // fails the database is as it was, and the files go back too: nothing changes.
+  'pgfail() {',
+  '  rm -f -- "$app/data/.layer-postgres.dump" "$app/data/.layer-postgres.sql"; rm -rf -- "$app/data"',
+  '  if [ -e "$app/data.before-restore-$stamp" ]; then mv -- "$app/data.before-restore-$stamp" "$app/data"; else mkdir -m 700 -- "$app/data"; fi',
+  '  echo "layer: $1; nothing was restored: data/ and the database are unchanged"; exit 6',
+  '}',
+  'for dump in "$app/data/.layer-postgres.dump" "$app/data/.layer-postgres.sql"; do',
+  '  [ -f "$dump" ] || continue',
   '  case "${DATABASE_URL:-}" in',
   '    postgresql://*)',
-  // The password in the environment (the agent's URL: a hex password), not in pg_restore's arguments.
+  // The password in the environment (the agent's URL: a hex password), not in the tools' arguments.
   '      rest="${DATABASE_URL#postgresql://}"; login="${rest%%@*}"; PGPASSWORD="${login#*:}"; export PGPASSWORD',
-  '      if ! pg_restore --clean --if-exists --no-owner --no-privileges --exit-on-error --single-transaction --dbname="postgresql://${login%%:*}@${rest#*@}" "$dump"; then rm -f -- "$dump"; echo "layer: files restored, but loading the Postgres dump failed"; exit 2; fi',
+  '      url="postgresql://${login%%:*}@${rest#*@}"',
+  '      case "$dump" in',
+  '        *.dump)',
+  '          if ! pg_restore --list "$dump" >/dev/null 2>&1; then pgfail "this server has PostgreSQL $(pg_restore --version | cut -d" " -f3), which can not read the Postgres dump in this backup (it was made by a newer PostgreSQL)"; fi',
+  '          pg_restore --clean --if-exists --no-owner --no-privileges --exit-on-error --single-transaction --dbname="$url" "$dump" || pgfail "loading the Postgres dump failed" ;;',
+  // A newer pg_dump sets transaction_timeout (PostgreSQL 17), which an older server doesn't know.
+  '        *) sed -e "/^SET transaction_timeout = /d" "$dump" | psql --no-psqlrc --quiet --single-transaction -v ON_ERROR_STOP=1 --dbname="$url" >/dev/null || pgfail "loading the Postgres dump failed" ;;',
+  '      esac',
   '      rm -f -- "$dump"; echo "layer: Postgres database restored" ;;',
   '    *) rm -f -- "$dump"; echo "layer: the backup has a Postgres dump, but the app has no Postgres now; skipped it" ;;',
   '  esac',
-  'fi',
+  'done',
   // The app's MySQL, the same way. MySQL can't load a dump in one transaction,
   // so the database as it was is dumped next to the replaced files first.
   'dump="$app/data/.layer-mysql.sql"',

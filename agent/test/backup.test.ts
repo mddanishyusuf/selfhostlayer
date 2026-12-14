@@ -1,4 +1,6 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { appActions } from "../src/actions/app.ts";
@@ -31,6 +33,14 @@ describe("backup.snapshot", () => {
     expect(run).toContain("--property=IPAddressDeny=any");
     expect(run).toContain(`--property=ReadWritePaths=${join(env.paths.appsRoot, "piqo", "data")}`);
     expect(run.slice(run.indexOf("--") + 1)).toEqual([env.paths.runtimeNode, "--no-warnings", "-e", systemdLiteral(SNAPSHOT_JOB), join(env.paths.appsRoot, "piqo", "data")]);
+  });
+
+  it("dumps Postgres as plain SQL for another server only when asked (portable)", async () => {
+    await snapshot();
+    expect(env.spawner.calls.find(([f]) => f === SYSTEMD_RUN)!).not.toContain("--setenv=LAYER_PG_PLAIN=1");
+    await backupActions["backup.snapshot"]!.run({ slug: "piqo", portable: true }, env.ctx, NO_IO);
+    expect(env.spawner.calls.filter(([f]) => f === SYSTEMD_RUN)[1]!).toContain("--setenv=LAYER_PG_PLAIN=1");
+    await expect(backupActions["backup.snapshot"]!.run({ slug: "piqo", portable: "yes" }, env.ctx, NO_IO)).rejects.toThrow(/true or false/);
   });
 
   it("deletes the partial file and reports the job's reason on failure", async () => {
@@ -72,6 +82,11 @@ describe("backup.restore", () => {
     env.spawner.respond = () => ({ code: 1 });
     await expect(restore(file)).rejects.toThrow("data/ is unchanged");
     expect(env.fake.calls.filter(([f, a]) => f === BIN.systemctl && a === "start")).toHaveLength(4);
+  });
+
+  it("says nothing changed when the Postgres dump didn't load", async () => {
+    env.spawner.respond = () => ({ code: 6 });
+    await expect(restore(file)).rejects.toThrow("loading its Postgres dump failed, so data/ and the database are unchanged");
   });
 
   it("restarts the app's Redis around it, so Redis loads the restored data/redis", async () => {
@@ -203,5 +218,63 @@ describe("backup.discard", () => {
     const result = await backupActions["backup.discard"]!.run({ file }, env.ctx, NO_IO);
     expect(result).toEqual({ file, discarded: true });
     expect(readdirSync(env.paths.stagingDir)).toEqual([]);
+  });
+});
+
+/** The restore script itself, run by sh with stand-ins for psql and pg_restore. */
+describe("RESTORE_JOB with a Postgres dump", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "layer-restore-job-"));
+    mkdirSync(join(dir, "bin"));
+    mkdirSync(join(dir, "app", "data"), { recursive: true });
+    writeFileSync(join(dir, "app", "data", "old.txt"), "OLD");
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  /** A stand-in program: records its arguments, PGPASSWORD and stdin, then exits with `code`. */
+  const tool = (name: string, code: number) =>
+    writeFileSync(join(dir, "bin", name), `#!/bin/sh\necho "$*" >"${dir}/${name}.args"\necho "$PGPASSWORD" >"${dir}/${name}.pw"\n[ -t 0 ] || cat >"${dir}/${name}.stdin"\nexit ${code}\n`, { mode: 0o755 });
+  const archive = (dump: string, contents: string) => {
+    const src = join(dir, "src");
+    mkdirSync(src);
+    writeFileSync(join(src, "new.txt"), "NEW");
+    writeFileSync(join(src, dump), contents);
+    return execFileSync("tar", ["--create", "--gzip", "--file=-", "-C", src, "."]);
+  };
+  const run = (input: Buffer) =>
+    spawnSync("/bin/sh", ["-c", RESTORE_JOB, "layer-restore", join(dir, "app"), "20261214000000"], {
+      input,
+      encoding: "utf8",
+      env: { PATH: `${join(dir, "bin")}:/usr/bin:/bin`, DATABASE_URL: "postgresql://app_piqo:s3cret@127.0.0.1:5432/app_piqo" },
+    });
+  const data = () => readdirSync(join(dir, "app", "data")).sort();
+
+  it("loads a plain SQL dump with psql in one transaction, leaving out settings an older server lacks", () => {
+    tool("psql", 0);
+    const r = run(archive(".layer-postgres.sql", "SET statement_timeout = 0;\nSET transaction_timeout = 0;\nCREATE TABLE t (id int);\n"));
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("Postgres database restored");
+    expect(readFileSync(join(dir, "psql.args"), "utf8")).toContain("--single-transaction -v ON_ERROR_STOP=1 --dbname=postgresql://app_piqo@127.0.0.1:5432/app_piqo");
+    expect(readFileSync(join(dir, "psql.pw"), "utf8").trim()).toBe("s3cret");
+    expect(readFileSync(join(dir, "psql.stdin"), "utf8")).toBe("SET statement_timeout = 0;\nCREATE TABLE t (id int);\n");
+    expect(data()).toEqual(["new.txt"]);
+  });
+
+  it("puts the files back and stops when the dump doesn't load", () => {
+    tool("psql", 3);
+    const r = run(archive(".layer-postgres.sql", "CREATE TABLE t (id int);\n"));
+    expect(r.status).toBe(6);
+    expect(r.stdout).toContain("nothing was restored: data/ and the database are unchanged");
+    expect(data()).toEqual(["old.txt"]);
+    expect(readdirSync(join(dir, "app")).filter((n) => n.startsWith("data."))).toEqual([]);
+  });
+
+  it("says so when a custom-format dump is from a newer PostgreSQL", () => {
+    writeFileSync(join(dir, "bin", "pg_restore"), `#!/bin/sh\n[ "$1" = --version ] && { echo "pg_restore (PostgreSQL) 16.16"; exit 0; }\necho "pg_restore: error: unsupported version (1.16) in file header" >&2; exit 1\n`, { mode: 0o755 });
+    const r = run(archive(".layer-postgres.dump", "PGDMP"));
+    expect(r.status).toBe(6);
+    expect(r.stdout).toContain("this server has PostgreSQL 16.16, which can not read the Postgres dump in this backup (it was made by a newer PostgreSQL)");
+    expect(data()).toEqual(["old.txt"]);
   });
 });

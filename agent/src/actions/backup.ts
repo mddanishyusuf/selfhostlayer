@@ -57,6 +57,9 @@ function removeStale(dir: string): void {
 
 async function backupSnapshot(params: Params, ctx: Context, io: CallIO) {
   const slug = assertSlug(params.slug);
+  // For another server (a move): Postgres as plain SQL, which any version loads.
+  const portable = params.portable ?? false;
+  if (typeof portable !== "boolean") throw new ValidationError("portable", "must be true or false");
   const { app, user } = await requireAppUser(ctx, slug);
   if (!existsSync(app.data)) throw new ActionError("not_found", `${slug} has no data folder`);
   diskGuard(ctx);
@@ -85,7 +88,7 @@ async function backupSnapshot(params: Params, ctx: Context, io: CallIO) {
         cwd: app.data,
         // Writable only so SQLite can open WAL databases (it touches -shm).
         readWrite: [app.data],
-        env: { PATH: "/usr/bin:/bin" },
+        env: { PATH: "/usr/bin:/bin", ...(portable ? { LAYER_PG_PLAIN: "1" } : {}) },
         // DATABASE_URL and MONGODB_URI, to dump the app's databases with its own logins.
         envFiles: [join(app.etcDir, "services.env")],
         memoryMb: 512,
@@ -198,6 +201,7 @@ async function backupRestore(params: Params, ctx: Context, io: CallIO) {
     // Whatever happened, the app runs again (on the restored data, or the old).
     await startAgain(ctx, slug, units);
   }
+  if (code === 6) throw new ActionError("restore_failed", `${name} was not restored: loading its Postgres dump failed, so data/ and the database are unchanged (see the output above)`);
   if (code === 2) throw new ActionError("restore_failed", `the files of ${name} were restored, but loading its database dump failed (see the output above)`);
   if (code !== 0) throw new ActionError("restore_failed", `restoring ${name} failed (exit ${code}); data/ is unchanged`);
   return { slug, restored: name, previous: `data.before-restore-${when}`, restarted: units };
